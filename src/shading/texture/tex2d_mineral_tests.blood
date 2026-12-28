@@ -229,7 +229,7 @@ test "bloodshot.mineral: ranges, mean albedo bands, zero-mean height, peak depth
 }
 
 test "bloodshot.mineral: px=16, px=0, age extremes, and degenerate inputs stay finite" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.PoolTasks } {
         let kinds = mineral_test_all_kinds()
         for k in 0u64..6u64 {
             let small = mineral_tile(kinds[k], MineralSpec { px: 16u32, seed: 3u32 })
