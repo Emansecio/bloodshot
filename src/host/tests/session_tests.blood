@@ -360,7 +360,8 @@ priv fn assert_inside_identical(a: [u8], b: [u8], fw: u64, rx: u64, ry: u64, rw:
 
 test "bloodshot.session.gpu: partial object and rect re-render, exactness, staleness, and auto-promotion" {
     if std.os.target_os() != 1u8 { return }
-    provide { std.sys.SystemFs, std.sys.Clock.Live, ui.WindowHost, Host } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, Host } {
+        if (std.sys.Env.var("BLOODSHOT_SESSION_OIDN_CHILD") ?? "").len() > 0 { return }
         let (pid, nonce) = std.sys.Fs.temp_seed("session-gpu")
         let dir = "target/session-gpu-$pid-$nonce"
         std.sys.Fs.make_dir_all(dir)?
@@ -468,5 +469,105 @@ test "bloodshot.session.gpu: partial object and rect re-render, exactness, stale
         assert std.sys.Fs.exists(exr_p)?
         let (_, fe2) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f5\",\"out\":\"$exr_p\",\"spp\":2}")?
         assert json_bool(fe2, "ok")?
+    }
+}
+
+priv fn session_oidn_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let env = std.sys.Env.var("BLOODSHOT_OIDN_LIB") ?? ""
+    if env.len() > 0 && (std.sys.Fs.exists(env) ?? false) { return true }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0 {
+        if std.sys.Fs.exists("$home/.local/opt/oidn/lib/libOpenImageDenoise.dylib") ?? false { return true }
+        if std.sys.Fs.exists("$home/.local/opt/oidn-2.5.1/lib/libOpenImageDenoise.dylib") ?? false { return true }
+    }
+    if std.sys.Fs.exists("/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib") ?? false { return true }
+    std.sys.Fs.exists("/opt/homebrew/opt/open-image-denoise/lib/libOpenImageDenoise.dylib") ?? false
+}
+
+priv fn session_oidn_cache_child() needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } fails { Error, std.json.Bad, std.NotFound, std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("session-oidn")
+    let dir = "target/session-oidn-$pid-$nonce"
+    std.sys.Fs.make_dir_all(dir)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+    let (sess, scene) = session_test_open()?
+    defer lookdev_session_close(mut sess)
+
+    let (_, r1) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r1.png\",\"spp\":4}")?
+    assert json_bool(r1, "ok")? && json_str(r1, "mode")? == "full"
+    let bgra_r1 = sess.cached_bgra.view_of().to_vec()
+    let (_, r2) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r2.png\",\"object\":1,\"pad\":6,\"spp\":4}")?
+    assert json_bool(r2, "ok")? && json_str(r2, "mode")? == "object"
+    let bgra_r2 = sess.cached_bgra.view_of().to_vec()
+    let (_, r3) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r3.png\",\"spp\":4}")?
+    assert json_bool(r3, "ok")? && json_str(r3, "mode")? == "full"
+    assert std.bytes.eq(bgra_r1.view_of(), sess.cached_bgra.view_of())
+    let (_, r4) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r4.png\",\"object\":1,\"pad\":6,\"spp\":4}")?
+    assert json_bool(r4, "ok")? && json_str(r4, "mode")? == "object"
+    assert std.bytes.eq(bgra_r2.view_of(), sess.cached_bgra.view_of())
+
+    // Exceed the 4-slot LRU cap with three additional distinct rect sizes, then return to full.
+    let (_, r5) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r5.png\",\"rect\":[8,8,64,48],\"spp\":4}")?
+    let (_, r6) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r6.png\",\"rect\":[16,12,80,56],\"spp\":4}")?
+    let (_, r7) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r7.png\",\"rect\":[24,16,96,64],\"spp\":4}")?
+    let (_, r8) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/r8.png\",\"spp\":4}")?
+    assert json_bool(r5, "ok")? && json_bool(r6, "ok")? && json_bool(r7, "ok")? && json_bool(r8, "ok")?
+    assert std.bytes.eq(bgra_r1.view_of(), sess.cached_bgra.view_of())
+}
+
+priv fn parse_oidn_init_ms(line: str) -> f64 fails { Error, std.Malformed } {
+    for part in line.split(", ") {
+        if part.starts_with("oidn_init_ms=") {
+            return std.num.parse_f64(part[13..part.len()])?
+        }
+    }
+    fail err(ErrorKind.Host, "missing oidn_init_ms in '$line'")
+}
+
+test "bloodshot.session.gpu: oidn filter LRU cache avoids re-commit across full and object alternation" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, ui.WindowHost, Host } {
+        if (std.sys.Env.var("BLOODSHOT_SESSION_OIDN_CHILD") ?? "").len() > 0 {
+            session_oidn_cache_child()?
+            return
+        }
+        if !session_oidn_available() { return }
+        let exe = std.sys.Process.self_path()?
+        let lib = std.sys.Env.var("BLOODSHOT_OIDN_LIB") ?? ""
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.args = [
+            "-u", "BLOODSHOT_OIDN_LIB", "-u", "BLOODSHOT_DENOISE_AUX",
+            "-u", "BLOODSHOT_DENOISE_QUALITY", "-u", "BLOODSHOT_DENOISE_F32",
+            "BLOODSHOT_DENOISE=oidn", "BLOODSHOT_GPU_INFO=1", "BLOODSHOT_SESSION_OIDN_CHILD=1",
+        ]
+        if lib.len() > 0 { cmd.args.push("BLOODSHOT_OIDN_LIB=$lib") }
+        cmd.args.push(exe)
+        let i = 0u64
+        loop {
+            match std.sys.Env.arg(i) {
+                .Some(a) => { cmd.args.push(a); i += 1 }
+                .None => break
+            }
+        }
+        let out = std.sys.Process.run_status(cmd)?
+        if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            let m = "oidn cache child failed: stdout=${out.stdout} stderr=${out.stderr}"
+            std.sys.Stdio.eprintln(m)
+            fail err(ErrorKind.Host, m)
+        }
+        let exec_lines: Vec<str> = []
+        for line in out.stderr.split("\n") {
+            if line.starts_with("trace: oidn ") && !line.starts_with("trace: oidn initialized") {
+                exec_lines.push(line.clone())
+            }
+        }
+        assert exec_lines.len() == 8
+        let init2 = parse_oidn_init_ms(exec_lines[2])?
+        let init3 = parse_oidn_init_ms(exec_lines[3])?
+        if !(init2 < 1.0 && init3 < 1.0) {
+            let m = "expected OIDN LRU cache hit (<1ms init): r3='${exec_lines[2]}' r4='${exec_lines[3]}'"
+            std.sys.Stdio.eprintln(m)
+            fail err(ErrorKind.Host, m)
+        }
     }
 }

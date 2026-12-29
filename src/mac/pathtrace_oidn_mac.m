@@ -23,23 +23,32 @@ enum {
     BS_OIDN_FORMAT_FLOAT3 = 3, BS_OIDN_FORMAT_HALF3 = 259,
     BS_OIDN_QUALITY_FAST = 4, BS_OIDN_QUALITY_BALANCED = 5, BS_OIDN_QUALITY_HIGH = 6,
     BS_OIDN_HALF_PIXEL_BYTES = 8, BS_OIDN_FLOAT_PIXEL_BYTES = 16,
+    BS_OIDN_FILTER_SLOTS = 4,
 };
 
 typedef enum { BS_OIDN_AUX_PREFILTER = 0, BS_OIDN_AUX_CLEAN = 1, BS_OIDN_AUX_NOISY = 2 } BsOidnAuxMode;
 
 typedef struct {
-    bool ready, useShared, sharedQueue, bufF32, bound, colorBound, pendingAsync;
+    bool valid, guided;
+    uint32_t w, h;
     BsOidnAuxMode auxMode;
-    int version, quality, colorQuality;
+    int quality;
+    uint64_t lastUse;
+    OidnFilter filter, albedoFilter, normalFilter;
+} BsOidnSlot;
+
+typedef struct {
+    bool ready, useShared, sharedQueue, bufF32, pendingAsync;
+    int version, activeSlot;
+    uint64_t useClock;
     double pendingInitMs;
     void *lib;
     OidnDevice dev;
-    OidnFilter filter, colorFilter, albedoFilter, normalFilter;
+    BsOidnSlot slots[BS_OIDN_FILTER_SLOTS];
     OidnBuffer oidnBuf[3]; // color, albedo, normal
     id<MTLBuffer> mtlBuf[3], mtlAlpha;
     id<MTLCommandBuffer> pendingPackCb;
     uint64_t bufBytes, alphaBytes;
-    uint32_t w, h, colorW, colorH;
     bool (*isMetalSupported)(void *);
     OidnDevice (*newMetalDevice)(void *const *, int);
     OidnDevice (*newDevice)(int);
@@ -123,6 +132,34 @@ static bool oidn_set_quality(OidnFilter f, int quality, char *err, size_t cap) {
     return false;
 }
 
+static void oidn_release_slot(BsOidnSlot *s) {
+    if (!s) return;
+    if (g_oidn.releaseFilter) {
+        if (s->albedoFilter) g_oidn.releaseFilter(s->albedoFilter);
+        if (s->normalFilter) g_oidn.releaseFilter(s->normalFilter);
+        if (s->filter) g_oidn.releaseFilter(s->filter);
+    }
+    *s = (BsOidnSlot){0};
+}
+
+static void oidn_release_all_slots(void) {
+    if (g_oidn.dev && g_oidn.syncDevice) g_oidn.syncDevice(g_oidn.dev);
+    for (int i = 0; i < BS_OIDN_FILTER_SLOTS; ++i) oidn_release_slot(&g_oidn.slots[i]);
+    g_oidn.activeSlot = -1;
+}
+
+// Release only slots bound to the outgoing OIDN buffers so an unbound pre-warmed filter
+// created in bs_trace_oidn_ready stays alive for the first bind.
+static void oidn_release_bound_slots(void) {
+    bool any = false;
+    for (int i = 0; i < BS_OIDN_FILTER_SLOTS; ++i) any = any || g_oidn.slots[i].valid;
+    if (any && g_oidn.dev && g_oidn.syncDevice) g_oidn.syncDevice(g_oidn.dev);
+    for (int i = 0; i < BS_OIDN_FILTER_SLOTS; ++i) {
+        if (g_oidn.slots[i].valid) oidn_release_slot(&g_oidn.slots[i]);
+    }
+    g_oidn.activeSlot = -1;
+}
+
 static void oidn_release_oidn_bufs(void) {
     for (int i = 0; i < 3; ++i) {
         if (g_oidn.releaseBuffer && g_oidn.oidnBuf[i]) g_oidn.releaseBuffer(g_oidn.oidnBuf[i]);
@@ -131,12 +168,11 @@ static void oidn_release_oidn_bufs(void) {
 }
 
 static void oidn_release_bufs(void) {
+    oidn_release_bound_slots();
     oidn_release_oidn_bufs();
     for (int i = 0; i < 3; ++i) g_oidn.mtlBuf[i] = nil;
     g_oidn.mtlAlpha = nil;
     g_oidn.bufBytes = g_oidn.alphaBytes = 0u;
-    g_oidn.w = g_oidn.h = g_oidn.colorW = g_oidn.colorH = 0u;
-    g_oidn.bound = g_oidn.colorBound = false;
 }
 
 static bool oidn_new_rt_filter(OidnFilter *slot, bool hdr, int quality, const char *label, char *err, size_t cap) {
@@ -155,9 +191,9 @@ static bool oidn_new_rt_filter(OidnFilter *slot, bool hdr, int quality, const ch
     return true;
 }
 
-static bool oidn_ensure_prefilters(int auxQuality, char *err, size_t cap) {
-    return oidn_new_rt_filter(&g_oidn.albedoFilter, false, auxQuality, "oidnNewFilter(RT/albedo)", err, cap) &&
-           oidn_new_rt_filter(&g_oidn.normalFilter, false, auxQuality, "oidnNewFilter(RT/normal)", err, cap);
+static bool oidn_ensure_prefilters(BsOidnSlot *s, int auxQuality, char *err, size_t cap) {
+    return oidn_new_rt_filter(&s->albedoFilter, false, auxQuality, "oidnNewFilter(RT/albedo)", err, cap) &&
+           oidn_new_rt_filter(&s->normalFilter, false, auxQuality, "oidnNewFilter(RT/normal)", err, cap);
 }
 
 // Checks whether the directory holding a loaded OIDN dylib also ships the Metal device plugin.
@@ -275,15 +311,14 @@ bool bs_trace_oidn_ready(bool mist, char *err, size_t cap) {
     const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
     const uint64_t tInit0 = logInfo ? mach_absolute_time() : 0u;
     const bool f32 = oidn_use_f32_env();
-    const BsOidnAuxMode auxMode = oidn_aux_mode_env(mist);
-    const int quality = oidn_quality_env();
-    const int auxQuality = oidn_aux_quality(quality);
     if (g_oidn.ready) {
         if (!bs_oidn_ensure_pipelines(f32, err, cap)) return false;
-        if (auxMode == BS_OIDN_AUX_PREFILTER && !oidn_ensure_prefilters(auxQuality, err, cap)) return false;
         if (logInfo) g_oidn.pendingInitMs += oidn_ms_since(tInit0);
         return true;
     }
+    const BsOidnAuxMode auxMode = oidn_aux_mode_env(mist);
+    const int quality = oidn_quality_env();
+    const int auxQuality = oidn_aux_quality(quality);
     id<MTLDevice> mtlDev = bs_metal_device();
     id<MTLCommandQueue> mtlQ = bs_metal_queue();
     if (!mtlDev || !mtlQ) {
@@ -316,12 +351,15 @@ bool bs_trace_oidn_ready(bool mist, char *err, size_t cap) {
     g_oidn.commitDevice(g_oidn.dev);
     if (!oidn_check_err("oidnCommitDevice", err, cap)) goto fail;
     g_oidn.version = g_oidn.getDeviceInt ? g_oidn.getDeviceInt(g_oidn.dev, "version") : 0;
-    if (!oidn_new_rt_filter(&g_oidn.filter, true, quality, "oidnNewFilter(RT)", err, cap)) goto fail;
-    g_oidn.setFilterBool(g_oidn.filter, "cleanAux", auxMode != BS_OIDN_AUX_NOISY);
+    BsOidnSlot *s0 = &g_oidn.slots[0];
+    if (!oidn_new_rt_filter(&s0->filter, true, quality, "oidnNewFilter(RT)", err, cap)) goto fail;
+    g_oidn.setFilterBool(s0->filter, "cleanAux", auxMode != BS_OIDN_AUX_NOISY);
     if (!oidn_check_err("oidnSetFilterBool", err, cap)) goto fail;
-    if (auxMode == BS_OIDN_AUX_PREFILTER && !oidn_ensure_prefilters(auxQuality, err, cap)) goto fail;
-    g_oidn.auxMode = auxMode;
-    g_oidn.quality = quality;
+    if (auxMode == BS_OIDN_AUX_PREFILTER && !oidn_ensure_prefilters(s0, auxQuality, err, cap)) goto fail;
+    s0->guided = true;
+    s0->auxMode = auxMode;
+    s0->quality = quality;
+    g_oidn.activeSlot = -1;
     g_oidn.bufF32 = f32;
     g_oidn.ready = true;
     if (logInfo) {
@@ -334,15 +372,14 @@ bool bs_trace_oidn_ready(bool mist, char *err, size_t cap) {
     }
     return true;
 fail:
-    OidnFilter fs[4] = { g_oidn.albedoFilter, g_oidn.normalFilter, g_oidn.colorFilter, g_oidn.filter };
-    for (int i = 0; i < 4; ++i) if (fs[i]) g_oidn.releaseFilter(fs[i]);
+    oidn_release_all_slots();
     if (g_oidn.dev) g_oidn.releaseDevice(g_oidn.dev);
     if (g_oidn.lib) dlclose(g_oidn.lib);
     g_oidn = (BsOidnState){0};
     return false;
 }
 
-static bool oidn_ensure_bufs(uint32_t w, uint32_t h, bool f32, bool *rebound, char *err, size_t cap) {
+static bool oidn_ensure_bufs(uint32_t w, uint32_t h, bool f32, char *err, size_t cap) {
     const uint64_t px = f32 ? (uint64_t)BS_OIDN_FLOAT_PIXEL_BYTES : (uint64_t)BS_OIDN_HALF_PIXEL_BYTES;
     const uint64_t need = (uint64_t)w * (uint64_t)h * px;
     const uint64_t needAlpha = (uint64_t)w * (uint64_t)h * (uint64_t)BS_OIDN_HALF_PIXEL_BYTES;
@@ -377,7 +414,6 @@ static bool oidn_ensure_bufs(uint32_t w, uint32_t h, bool f32, bool *rebound, ch
     g_oidn.bufF32 = f32;
     g_oidn.bufBytes = need;
     g_oidn.alphaBytes = needAlpha;
-    *rebound = true;
     return true;
 alloc_fail:
     oidn_release_bufs();
@@ -395,27 +431,84 @@ static bool oidn_bind_inplace(OidnFilter f, const char *name, OidnBuffer buf, in
     return oidn_check_err(label, err, cap);
 }
 
-static bool oidn_bind_guided(uint32_t w, uint32_t h, int fmt, size_t px, BsOidnAuxMode auxMode,
+static bool oidn_bind_guided(BsOidnSlot *s, uint32_t w, uint32_t h, int fmt, size_t px, BsOidnAuxMode auxMode,
                              int quality, char *err, size_t cap) {
+    if (!oidn_new_rt_filter(&s->filter, true, quality, "oidnNewFilter(RT)", err, cap)) return false;
     const size_t row = (size_t)w * px;
-    if (!oidn_set_quality(g_oidn.filter, quality, err, cap)) return false;
-    g_oidn.setFilterBool(g_oidn.filter, "cleanAux", auxMode != BS_OIDN_AUX_NOISY);
-    g_oidn.setFilterImage(g_oidn.filter, "color", g_oidn.oidnBuf[0], fmt, w, h, 0, px, row);
-    g_oidn.setFilterImage(g_oidn.filter, "albedo", g_oidn.oidnBuf[1], fmt, w, h, 0, px, row);
-    g_oidn.setFilterImage(g_oidn.filter, "normal", g_oidn.oidnBuf[2], fmt, w, h, 0, px, row);
-    g_oidn.setFilterImage(g_oidn.filter, "output", g_oidn.oidnBuf[0], fmt, w, h, 0, px, row);
-    g_oidn.commitFilter(g_oidn.filter);
+    if (!oidn_set_quality(s->filter, quality, err, cap)) return false;
+    g_oidn.setFilterBool(s->filter, "cleanAux", auxMode != BS_OIDN_AUX_NOISY);
+    g_oidn.setFilterImage(s->filter, "color", g_oidn.oidnBuf[0], fmt, w, h, 0, px, row);
+    g_oidn.setFilterImage(s->filter, "albedo", g_oidn.oidnBuf[1], fmt, w, h, 0, px, row);
+    g_oidn.setFilterImage(s->filter, "normal", g_oidn.oidnBuf[2], fmt, w, h, 0, px, row);
+    g_oidn.setFilterImage(s->filter, "output", g_oidn.oidnBuf[0], fmt, w, h, 0, px, row);
+    g_oidn.commitFilter(s->filter);
     if (!oidn_check_err("oidnCommitFilter", err, cap)) return false;
     if (auxMode != BS_OIDN_AUX_PREFILTER) return true;
-    if (!g_oidn.albedoFilter || !g_oidn.normalFilter) {
-        bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: prefilter handle unavailable");
+    const int auxQ = oidn_aux_quality(quality);
+    if (!oidn_ensure_prefilters(s, auxQ, err, cap)) return false;
+    return oidn_bind_inplace(s->albedoFilter, "albedo", g_oidn.oidnBuf[1], fmt, w, h, px, auxQ,
+                             "oidnCommitFilter(albedo)", err, cap) &&
+           oidn_bind_inplace(s->normalFilter, "normal", g_oidn.oidnBuf[2], fmt, w, h, px, auxQ,
+                             "oidnCommitFilter(normal)", err, cap);
+}
+
+// Keep a small LRU cache of committed OIDN filter graphs so alternating full-frame and
+// partial ROI/object renders (e.g. `--session`) reuse their compiled Metal graphs.
+static bool oidn_acquire_slot(uint32_t w, uint32_t h, bool guided, BsOidnAuxMode auxMode,
+                              int quality, int fmt, size_t px, char *err, size_t cap) {
+    for (int i = 0; i < BS_OIDN_FILTER_SLOTS; ++i) {
+        BsOidnSlot *s = &g_oidn.slots[i];
+        if (s->valid && s->guided == guided && s->w == w && s->h == h &&
+            s->quality == quality && (!guided || s->auxMode == auxMode)) {
+            s->lastUse = ++g_oidn.useClock;
+            g_oidn.activeSlot = i;
+            return true;
+        }
+    }
+    int victim = -1;
+    for (int i = 0; i < BS_OIDN_FILTER_SLOTS; ++i) {
+        if (!g_oidn.slots[i].valid && g_oidn.slots[i].filter) { victim = i; break; }
+    }
+    if (victim < 0) {
+        for (int i = 0; i < BS_OIDN_FILTER_SLOTS; ++i) {
+            if (!g_oidn.slots[i].valid) { victim = i; break; }
+        }
+    }
+    if (victim < 0) {
+        victim = 0;
+        for (int i = 1; i < BS_OIDN_FILTER_SLOTS; ++i) {
+            if (g_oidn.slots[i].lastUse < g_oidn.slots[victim].lastUse) victim = i;
+        }
+        if (g_oidn.syncDevice) g_oidn.syncDevice(g_oidn.dev);
+        oidn_release_slot(&g_oidn.slots[victim]);
+    }
+    BsOidnSlot *s = &g_oidn.slots[victim];
+    if (s->filter && (s->guided != guided || s->quality != quality ||
+                      (guided && s->auxMode == BS_OIDN_AUX_PREFILTER && auxMode != BS_OIDN_AUX_PREFILTER))) {
+        oidn_release_slot(s);
+    }
+    bool ok = false;
+    if (guided) {
+        ok = oidn_bind_guided(s, w, h, fmt, px, auxMode, quality, err, cap);
+    } else {
+        ok = oidn_new_rt_filter(&s->filter, true, quality, "oidnNewFilter(RT/color)", err, cap) &&
+             oidn_bind_inplace(s->filter, "color", g_oidn.oidnBuf[0], fmt, w, h, px,
+                               quality, "oidnCommitFilter(color)", err, cap);
+    }
+    if (!ok) {
+        oidn_release_slot(s);
+        g_oidn.activeSlot = -1;
         return false;
     }
-    const int auxQ = oidn_aux_quality(quality);
-    return oidn_bind_inplace(g_oidn.albedoFilter, "albedo", g_oidn.oidnBuf[1], fmt, w, h, px, auxQ,
-                             "oidnCommitFilter(albedo)", err, cap) &&
-           oidn_bind_inplace(g_oidn.normalFilter, "normal", g_oidn.oidnBuf[2], fmt, w, h, px, auxQ,
-                             "oidnCommitFilter(normal)", err, cap);
+    s->valid = true;
+    s->guided = guided;
+    s->w = w;
+    s->h = h;
+    s->auxMode = auxMode;
+    s->quality = quality;
+    s->lastUse = ++g_oidn.useClock;
+    g_oidn.activeSlot = victim;
+    return true;
 }
 
 bool bs_oidn_prepare(uint32_t w, uint32_t h, bool guided, bool mist,
@@ -428,31 +521,9 @@ bool bs_oidn_prepare(uint32_t w, uint32_t h, bool guided, bool mist,
     const int fmt = f32 ? BS_OIDN_FORMAT_FLOAT3 : BS_OIDN_FORMAT_HALF3;
     const size_t px = f32 ? (size_t)BS_OIDN_FLOAT_PIXEL_BYTES : (size_t)BS_OIDN_HALF_PIXEL_BYTES;
     const int quality = oidn_quality_env();
-    bool rebound = false;
-    if (!oidn_ensure_bufs(w, h, f32, &rebound, err, cap)) return false;
-    if (guided) {
-        const BsOidnAuxMode auxMode = oidn_aux_mode_env(mist);
-        if (rebound || !g_oidn.bound || g_oidn.w != w || g_oidn.h != h ||
-            g_oidn.auxMode != auxMode || g_oidn.quality != quality) {
-            g_oidn.bound = oidn_bind_guided(w, h, fmt, px, auxMode, quality, err, cap);
-            g_oidn.w = g_oidn.bound ? w : 0u;
-            g_oidn.h = g_oidn.bound ? h : 0u;
-            if (!g_oidn.bound) return false;
-            g_oidn.auxMode = auxMode;
-            g_oidn.quality = quality;
-        }
-    } else {
-        if (!oidn_new_rt_filter(&g_oidn.colorFilter, true, quality, "oidnNewFilter(RT/color)", err, cap)) return false;
-        if (rebound || !g_oidn.colorBound || g_oidn.colorW != w || g_oidn.colorH != h ||
-            g_oidn.colorQuality != quality) {
-            g_oidn.colorBound = oidn_bind_inplace(g_oidn.colorFilter, "color", g_oidn.oidnBuf[0], fmt, w, h, px,
-                                                  quality, "oidnCommitFilter(color)", err, cap);
-            g_oidn.colorW = g_oidn.colorBound ? w : 0u;
-            g_oidn.colorH = g_oidn.colorBound ? h : 0u;
-            if (!g_oidn.colorBound) return false;
-            g_oidn.colorQuality = quality;
-        }
-    }
+    const BsOidnAuxMode auxMode = guided ? oidn_aux_mode_env(mist) : BS_OIDN_AUX_CLEAN;
+    if (!oidn_ensure_bufs(w, h, f32, err, cap)) return false;
+    if (!oidn_acquire_slot(w, h, guided, auxMode, quality, fmt, px, err, cap)) return false;
     *init_ms = logInfo ? (g_oidn.pendingInitMs + oidn_ms_since(tBind0)) : 0.0;
     g_oidn.pendingInitMs = 0.0;
     *out = (BsOidnScratch){ g_oidn.mtlBuf[0], g_oidn.mtlBuf[1], g_oidn.mtlBuf[2], g_oidn.mtlAlpha, f32 };
@@ -471,6 +542,12 @@ bool bs_oidn_execute(id<MTLCommandBuffer> cb, uint32_t w, uint32_t h,
     // on the GPU without a synchronous CPU wait before denoising.
     const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
     const bool f32 = g_oidn.bufF32;
+    BsOidnSlot *slot = (g_oidn.activeSlot >= 0 && g_oidn.activeSlot < BS_OIDN_FILTER_SLOTS)
+        ? &g_oidn.slots[g_oidn.activeSlot] : NULL;
+    if (!slot || !slot->valid || !slot->filter) {
+        bs_err_set(err, cap, "BLOODSHOT_DENOISE=oidn: active filter slot unavailable");
+        return false;
+    }
     const bool canAsync = g_oidn.useShared && g_oidn.sharedQueue && g_oidn.executeFilterAsync != NULL;
     FnOidnExecuteFilter runFilter = canAsync ? g_oidn.executeFilterAsync : g_oidn.executeFilter;
     if (!canAsync && !bs_metal_finish(cb, "Scene3D OIDN pack", err, cap)) return false;
@@ -486,13 +563,13 @@ bool bs_oidn_execute(id<MTLCommandBuffer> cb, uint32_t w, uint32_t h,
         for (int i = 0; i < n; ++i) g_oidn.writeBuffer(g_oidn.oidnBuf[i], 0, bytes, g_oidn.mtlBuf[i].contents);
         if (!oidn_check_err("oidnWriteBuffer", err, cap)) goto fail_async;
     }
-    if (guided && g_oidn.auxMode == BS_OIDN_AUX_PREFILTER) {
-        runFilter(g_oidn.albedoFilter);
+    if (guided && slot->auxMode == BS_OIDN_AUX_PREFILTER) {
+        runFilter(slot->albedoFilter);
         if (!oidn_check_err("oidnExecuteFilter(albedo)", err, cap)) goto fail_async;
-        runFilter(g_oidn.normalFilter);
+        runFilter(slot->normalFilter);
         if (!oidn_check_err("oidnExecuteFilter(normal)", err, cap)) goto fail_async;
     }
-    runFilter(guided ? g_oidn.filter : g_oidn.colorFilter);
+    runFilter(slot->filter);
     if (!oidn_check_err("oidnExecuteFilter", err, cap)) goto fail_async;
     if (!g_oidn.useShared) {
         g_oidn.readBuffer(g_oidn.oidnBuf[0], 0, bytes, g_oidn.mtlBuf[0].contents);
@@ -505,12 +582,11 @@ bool bs_oidn_execute(id<MTLCommandBuffer> cb, uint32_t w, uint32_t h,
             if (!oidn_check_err("oidnSyncDevice", err, cap)) goto fail_async;
         }
         const double execMs = oidn_ms_since(t0);
-        const int q = guided ? g_oidn.quality : g_oidn.colorQuality;
         fprintf(stderr,
                 "trace: oidn %ux%u %.2f ms (oidn_ms=%.2f, oidn_init_ms=%.2f, oidn_exec_ms=%.2f, "
                 "shared=%d, async=%d, split=%d, aux=%s, quality=%s, f32=%d)\n",
                 w, h, execMs, init_ms + execMs, init_ms, execMs, g_oidn.useShared ? 1 : 0, canAsync ? 1 : 0,
-                split ? 1 : 0, guided ? oidn_aux_mode_name(g_oidn.auxMode) : "none", oidn_quality_name(q), f32 ? 1 : 0);
+                split ? 1 : 0, guided ? oidn_aux_mode_name(slot->auxMode) : "none", oidn_quality_name(slot->quality), f32 ? 1 : 0);
     }
     return true;
 fail_async:
