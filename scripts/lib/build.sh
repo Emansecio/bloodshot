@@ -206,6 +206,7 @@ compile_example() (
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   # A concurrent cold invocation may have published this binary while we waited.
   if [[ "${1:-}" == cache ]] && is_exec_file "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
+  if [[ $cmd != frames ]]; then ensure_mac_archive; fi
   # Blood 0.0.23+ `build` syncs authored edits without rewriting sources and keeps
   # incremental build/object caches warm (`--frozen` skips writing receipts and misses
   # every cache; a preceding `load .` uses a separate store).
@@ -415,5 +416,6 @@ run_test() {
     fi
     echo "bloodshot test: discovered ${#test_operands[@]} test files under src/ and tools/" >&2
   fi
+  ensure_mac_archive
   (cd "$ROOT" && "$BLOOD" test ${test_flags[@]+"${test_flags[@]}"} "${test_operands[@]}")
 }

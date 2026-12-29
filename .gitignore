@@ -19,3 +19,4 @@ assets/instruments/*
 .DS_Store
 __pycache__/
 .toolchain/
+src/.maclib/

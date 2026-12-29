@@ -264,6 +264,7 @@ run_golden() {
   scratch_cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-golden-cache.XXXXXX")"
   trap cleanup_golden EXIT
   if needs_rebuild "$runner" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"; then
+    ensure_mac_archive
     : > "$scratch/started"
     cp -cR workspace.blood src tools pkg "$scratch/" 2>/dev/null || cp -R workspace.blood src tools pkg "$scratch/"
     driver="$scratch/src/examples/flagship/golden_driver.blood"

@@ -5,9 +5,10 @@
 # src/mac stays in small files: each at most 750 lines, each .m compiled, warnings fatal.
 check_objc() {
   local bad=0 stats="" count=0 largest=0 c l tag rest
+  local mac_list="$ROOT/src/mac/sources.list"
   stats="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) -print0 \
     | LC_ALL=C sort -z \
-    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" MAC_LIST="$mac_list" awk '
       function relpath(p) {
         return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
       }
@@ -23,9 +24,18 @@ check_objc() {
         if (ARGC <= 1) exit 0
         prefix = ENVIRON["ROOT_PREFIX"]
         pkg_file = ENVIRON["PKG_FILE"]
+        mac_list = ENVIRON["MAC_LIST"]
+        use_list = 0
+        while ((getline mline < mac_list) > 0) {
+          use_list = 1
+          if (mline != "" && mline !~ /^#/) listed[mline] = 1
+        }
+        close(mac_list)
         pkg = ""
-        while ((getline pline < pkg_file) > 0) pkg = pkg pline "\n"
-        close(pkg_file)
+        if (!use_list) {
+          while ((getline pline < pkg_file) > 0) pkg = pkg pline "\n"
+          close(pkg_file)
+        }
         bad = 0; count = 0; largest = 0; cur = ""
         for (i = 1; i < ARGC; i++) {
           f = ARGV[i]
@@ -33,8 +43,23 @@ check_objc() {
           if (f ~ /\.m$/) {
             b = f
             sub(/.*\//, "", b)
-            if (index(pkg, "\"mac/" b "\"") == 0) {
+            if (use_list) {
+              if (!("mac/" b in listed)) {
+                printf "ERR\tobjc: %s is not in src/mac/sources.list, so it is never compiled\n", relpath(f)
+                bad = 1
+              } else {
+                seen_listed["mac/" b] = 1
+              }
+            } else if (index(pkg, "\"mac/" b "\"") == 0) {
               printf "ERR\tobjc: %s is not in c_sources in src/package.blood, so it is never compiled\n", relpath(f)
+              bad = 1
+            }
+          }
+        }
+        if (use_list) {
+          for (k in listed) {
+            if (!(k in seen_listed)) {
+              printf "ERR\tobjc: src/mac/sources.list names missing file src/%s\n", k
               bad = 1
             }
           }
@@ -68,6 +93,10 @@ check_objc() {
   done <<< "$stats"
   if ! grep -q -F '"-Wall", "-Wextra", "-Werror"' "$ROOT/src/package.blood"; then
     echo "objc: c_flags in src/package.blood must keep \"-Wall\", \"-Wextra\", \"-Werror\"" >&2
+    bad=1
+  fi
+  if [[ -f "$mac_list" ]] && ! grep -q -F -- "-Wall -Wextra -Werror" "$ROOT/scripts/lib/mac_archive.sh"; then
+    echo "objc: scripts/lib/mac_archive.sh must keep -Wall -Wextra -Werror" >&2
     bad=1
   fi
   local exp_tmp ext_tmp dupes only_c only_b
