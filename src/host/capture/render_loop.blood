@@ -21,37 +21,13 @@ priv fn apply_scene_fonts(mut sh: ui.Window, fonts: [FontSpec]) needs { ui.Windo
     }
 }
 
-/// Uploads every scene image into its slot. An image that fails to decode or upload fails the
-/// render: a film never ships with a silently missing texture.
-priv fn apply_scene_images(mut sh: ui.Window, images: [ImageSpec]) needs { ui.WindowHost, Host } fails { Error } {
-    upload_scene_images(mut sh, 0, images)?
-}
-
-priv fn upload_scene_images(mut sh: ui.Window, target_4x: u64, images: [ImageSpec]) needs { ui.WindowHost, Host } fails { Error } {
-    for i in 0..images.len {
-        let spec = images[i]
-        if spec.slot == 0u32 || spec.path.len == 0 { continue }
-        let dec = match spec.symbol {
-            Option.Some(sym) => decode_sf_symbol(spec.path, sym)?
-            Option.None => decode_image_rgba(spec.path)?
-        }
-        let uploaded = if target_4x != 0 {
-            Host.canvas_4x_image(target_4x, spec.slot, dec.rgba.view_of(), dec.width, dec.height) != 0
-        } else {
-            !sh.replace_image(ui.ImageId { raw: spec.slot }, dec.rgba.view_of(), dec.width.to_u64(), dec.height.to_u64()).is_none()
-        }
-        if !uploaded {
-            fail err(ErrorKind.Host, "failed to upload image '${spec.path}' (${dec.width}x${dec.height}) into slot ${spec.slot}")
-        }
-    }
-}
-
 /// At 4x the shell still measures layout at the authored point size. Only the native
 /// target rasterizes; doubling point sizes instead would change CoreText's optical metrics.
 pub struct CaptureShell {
     pub window: ui.Window
     pub target_4x: u64 = 0
     priv late_flush: bool = false
+    priv mips: ImageMipCache = ImageMipCache {}
 }
 
 pub fn CaptureShell.host_handle(sh: CaptureShell) -> u64 { sh.window.host_handle() }
@@ -97,7 +73,7 @@ priv fn open_headless_for(
                     }
                 }
             }
-            upload_scene_images(mut sh.window, sh.target_4x, images)?
+            sh.mips = upload_scene_images(mut sh.window, sh.target_4x, images)?
         } catch {
             Error { kind, detail } => { sh.close(); fail err(kind, detail) }
         }
@@ -268,13 +244,12 @@ priv fn render_frame_gpu_at<Rig: Painter>(
     prev_hash = .None
     let eff_n = req.n_sub.to_u64()
     let dither = if req.blur.dither { CANVAS_BLUR_DITHER } else { 0u32 }
-    let aligned = center_ns == frame_to_ns(req.frame, spec.fps)
     let shot = ShotWindow.at(scene.cuts, center_ns)
     eval.stage.freeze_auto_glide_at(center_ns)
     let sub_err: Option<Error> = try {
         for s in 0..eff_n {
             let s8 = s.to_u8()
-            let t_ns = if aligned { shot.tap(req.frame, s8, spec) } else { shot_tap_at(shot, center_ns, s8, spec) }
+            let t_ns = scene_shutter_tap(shot, scene.cuts, scene.duration_ns, req.frame, center_ns, s8, spec)
             eval_scene_frame_host_into(scene, req.frame, t_ns, sh.window, mut eval.stage, mut eval.slab, mut eval.scratch, mut eval.fb)
             let is_last = s + 1 == eff_n
             if eval.stage.particle_queue.active() { eval.stage.particle_queue.prepare()? }
@@ -352,21 +327,8 @@ pub fn RenderSession.open<Rig: Painter>(
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost
 } fails { Error } {
     let total_frames = total_frames_for(scene.duration_ns, spec.fps)
-    let verify_ms: u64 = 0
-    if options.verify_before_render {
-        let clipped = start_frame > 0 || end_frame < total_frames
-        let vcfg = VerifyConfig {
-            check_audio: options.check_lufs && include_audio,
-            from_frame: if clipped { start_frame } else { 0 },
-            to_frame: if clipped { .Some(end_frame) } else { .None },
-            ..VerifyConfig.default()
-        }
-        let rep = verify_with_spec(scene, spec, SfText {}, vcfg)?
-        verify_ms = rep.elapsed_ms
-        if !rep.clean() {
-            fail err(ErrorKind.Verify, "pre-render verify failed: ${rep.summary()}")
-        }
-    }
+    let fixed_blur = BlurConfig { mode: ShutterMode.Fixed { samples: spec.shutter_samples } }
+    let verify_ms = verify_before_render_gate(scene, spec, fixed_blur, start_frame, end_frame, total_frames, options, include_audio)?
 
     let t0 = std.sys.Clock.now()
     let vw = spec.logical_w()
@@ -562,7 +524,11 @@ priv fn render_video_scheduled<Rig: Painter>(
 ) -> RenderStats needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost
 } fails { Error } {
-    let sess = RenderSession.open(scene, spec, out_path, start_frame, end_frame, options, include_audio)?
+    let total = total_frames_for(scene.duration_ns, spec.fps)
+    let verify_ms = verify_before_render_gate(scene, spec, blur, start_frame, end_frame, total, options, include_audio)?
+    let open_opts = RenderOptions { verify_before_render: false, ..options }
+    let sess = RenderSession.open(scene, spec, out_path, start_frame, end_frame, open_opts, include_audio)?
+    sess.verify_ms = verify_ms
     let failed: Option<Error> = try {
         if shutter_ranges.len() == 0 {
             sess.render_range(scene, start_frame, end_frame, blur)?
@@ -585,7 +551,11 @@ priv fn render_with_children<Rig: Painter>(
 ) -> RenderStats needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost
 } fails { Error } {
-    let sess = RenderSession.open(scene, spec, out_path, start_frame, end_frame, opts, include_audio)?
+    let total = total_frames_for(scene.duration_ns, spec.fps)
+    let verify_ms = verify_before_render_gate(scene, spec, blur, start_frame, end_frame, total, opts, include_audio)?
+    let open_opts = RenderOptions { verify_before_render: false, ..opts }
+    let sess = RenderSession.open(scene, spec, out_path, start_frame, end_frame, open_opts, include_audio)?
+    sess.verify_ms = verify_ms
     let failed: Option<Error> = try {
         sess.render_range_with_children(scene, start_frame, end_frame, blur, [], mut children)?
         .None
@@ -642,6 +612,7 @@ pub fn render_crop<Rig: Painter>(
     if crop.width == 0 || crop.height == 0 || crop.x > fw || crop.y > fh || crop.width > fw - crop.x || crop.height > fh - crop.y {
         fail err(ErrorKind.Cli, "--crop (${crop.x},${crop.y},${crop.width},${crop.height}) is empty or exceeds frame bounds (${fw}x${fh} px)")
     }
+    invalidate_stills_resume_for_path(out_path)?
 
     let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
     if sh.host_handle() == 0 {

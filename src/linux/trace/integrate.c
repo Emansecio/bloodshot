@@ -187,7 +187,7 @@ static inline __attribute__((always_inline)) V path(
         ratio=mis(pdf,pt_light_pdf(w,o,lr,last_dist>0.f ? h.t+last_dist : h.t,last_lt_pos,last_lt_n));
       }
       if (m->finish.w==4) {
-        float omega=TAU*cap_height(m,m->origin.xyz-r.o);
+        float omega=TAU*cap_height(m,m->origin.xyz-(r.o-r.d*last_dist));
         if (pdf>0) ratio=mis(pdf,(1-w->env_p)*o->pmf/hi(1.e-20f,omega));
         if (!depth) ratio*=m->base.x;
         float ct=pt_coronal_T(m,r,h.t,hash32(n.seed+n.sample*53+key)+4);
@@ -195,6 +195,7 @@ static inline __attribute__((always_inline)) V path(
         if (eye && !depth && mask==Primary) eye->transmittance*=ct;
       }
       V flux=pt_emitted(w,o,r.o+h.t*r.d,-r.d);
+      if (pt_is_sphere_hit(w,h.id)) flux*=pt_sphere_tint(w->spheres,h.tri);
       float ss=pt_lamp_specular_scale(m),ds=pt_lamp_diffuse_scale(m);
       if (ss<1.f || ds<1.f) flux*=rgb(ds)+(ss-ds)*last_gloss;
       V emitted=weight*flux*ratio;
@@ -219,7 +220,7 @@ static inline __attribute__((always_inline)) V path(
       inside=pt_medium_step(w->objects,&media,(int32_t)h.id,hit_prio,s.front);
       if (pdf>0.f) last_dist+=h.t;
       if (thin_cross<16u) { ++thin_cross; ++limit; }
-      r=(Ray){offset(s.p,-s.geometric),r.d};
+      r=(Ray){pt_offset(&s,-s.geometric),r.d};
       continue;
     }
     if (!solid && m->medium.w<=1 && s.strand.y==0) {
@@ -236,7 +237,7 @@ static inline __attribute__((always_inline)) V path(
         s.coat_frame.y=dot(cb,s.coat_frame.y)<0 ? -cb : cb;
       } else s.coat_frame=s.frame;
     }
-    if (m->pbr.y || o->canopy) {
+    if (m->pbr.y || o->canopy || (solid && m->finish.w==0 && m->media.w>0 && peak(m->emit.xyz)>0)) {
       V em=s.emission;
       float ss=1.f,ds=1.f;
       if (m->finish.w==-3) {
@@ -336,7 +337,7 @@ static inline __attribute__((always_inline)) V path(
       float radius=draw(probe,1);
       V2 d=disk(draw(probe,0),radius);
       V dir=mul(basis(s.geometric),v3(d.x,d.y,sqrtf(1-radius)));
-      Ray contact={offset(s.p,s.geometric),dir};
+      Ray contact={pt_offset(&s,s.geometric),dir};
       if (found(pt_hit(w,contact,time,Shadow,0,w->contact_range))) l.kd*=1-w->contact_loss;
     }
     if ((m->close_z.w>0 || peak(m->media.xyz)>0) && s.front) {
@@ -382,7 +383,7 @@ static inline __attribute__((always_inline)) V path(
       float p=lo(.95f,hi(water,.56f*s.water));
       if (residual<p) {
         weight*=water/p;
-        r=(Ray){offset(s.p,s.geometric),reflect(r.d,water_n)};
+        r=(Ray){pt_offset(&s,s.geometric),reflect(r.d,water_n)};
         last_gloss=rgb(1);
         pdf=0;
         continue;
@@ -401,7 +402,7 @@ static inline __attribute__((always_inline)) V path(
     pdf=f.pdf; last_dist=0.f;
     if (!(pdf>1.e-9f)) break;
     if (w->light_tree) {
-      last_lt_pos=l.fiber ? s.p : offset(s.p,s.geometric);
+      last_lt_pos=l.fiber ? s.p : pt_offset(&s,s.geometric);
       last_lt_n=pt_light_tree_normal(&l);
     }
     if (probe_w>0.f) f.diffuse*=1.f-probe_w;
@@ -426,7 +427,7 @@ static inline __attribute__((always_inline)) V path(
     if (l.fiber) {
       r=(Ray){pt_fiber_origin(&s,d),d};
       start=pt_fiber_exit(w,&s,m,r,time,FLT_MAX,mask);
-    } else r=(Ray){offset(s.p,back ? -s.geometric : s.geometric),d};
+    } else r=(Ray){pt_offset(&s,back ? -s.geometric : s.geometric),d};
   }
   }
   if (split) {
@@ -576,123 +577,4 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
 }
 static void direct_row(void *ptr,unsigned y) { Exposure *e=ptr; pixels(e,e->roi_y+y,true); }
 static void row(void *ptr,unsigned y) { Exposure *e=ptr; pixels(e,e->roi_y+y,false); }
-const char *pt_raw(Scene *s,Exposure *e) {
-  bool dispatched=false;
-  e->has_glossy=false;
-  e->has_matte=false;
-  e->has_groups=false;
-  const char *err=pt_gpu(s,e,&dispatched);
-  if (dispatched) plate_roi_reset(e);
-  if (!err && !dispatched) {
-    if (!(e->control&Generic)) pt_specialize(e->world);
-    err=pt_bake(e);
-    if (!err) err=pt_seed_di(e);
-    const World *w=e->world;
-    bool simple=!err && !(e->control&Generic) && w->c[BS_CAM_BOUNCES]==1 && !w->glass && !w->fire &&
-                !e->di && !e->grid && !w->panes && !w->mediums && !w->stellar && !haze(w->c);
-    if (!err) {
-      if (e->cropped) plate_clear_roi(e);
-      bs_rows(e->roi_h,simple ? direct_row : row,e);
-      if (e->glossy) e->has_glossy=true;
-      if (e->matte) e->has_matte=true;
-      if (e->groups) e->has_groups=true;
-    }
-    free(e->di); e->di=NULL;
-    free(e->grid); e->grid=NULL;
-  }
-  return err;
-}
-const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out) {
-  if (!w || !h || (uint64_t)w*h>33554432 || !out) return "invalid Scene3D dimensions";
-  const float *c=s->packet;
-  if (s->fire) {
-    bool active=false;
-    for (unsigned k=CameraWords;k<s->stride;k+=DrawWords)
-      active|=c[k+BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME;
-    if (!active) pt_quench(s);
-  }
-  if (c[BS_CAM_HISTORY_COUNT] && backdrop) return "temporal exposures need the environment for background";
-  World world;
-  const char *error=pt_world(&world,s,c);
-  size_t n=(size_t)w*h;
-  Exposure e={.world=&world,.width=w,.height=h,.roi_w=w,.roi_h=h,.control=s->control,.backdrop=backdrop};
-  V4 *tmp=NULL;
-  PlateScratch *ps=NULL;
-  bool owned=true;
-  PtAov aov={0};
-  if (!error) error=pt_aov_begin(&aov,(unsigned)c[BS_CAM_DENOISE_PASSES],w,h);
-  if (error) goto done;
-  bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0;
-  bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
-  bool need_guide=filter_here || s->reveal.mode!=0u || (aov.mask&PtAovGuides)!=0;
-  bool need_media=(aov.mask&PtAovMedia)!=0;
-  bool need_matte=(aov.mask&PtAovMatte)!=0;
-  bool need_groups=(aov.mask&PtAovLightGroups)!=0;
-  if ((ps=plate_acquire(n))) {
-    owned=false;
-    void *po=plate_grow(ps->output,&ps->out_cap,sizeof(V4)*n);
-    if (po) ps->output=po;
-    e.output=po;
-    if (need_guide) {
-      void *pg=plate_grow(ps->guide,&ps->guide_cap,sizeof(Guide)*n);
-      if (pg) ps->guide=pg;
-      e.guide=pg;
-    }
-    if (need_denoise) {
-      void *pg=plate_grow(ps->glossy,&ps->glossy_cap,sizeof(V4)*n);
-      if (pg) ps->glossy=pg;
-      e.glossy=pg;
-      void *pt=plate_grow(ps->tmp,&ps->tmp_cap,sizeof(V4)*2*n);
-      if (pt) ps->tmp=pt;
-      tmp=pt;
-    }
-  } else {
-    e.output=malloc(sizeof(V4)*n);
-    if (need_guide) e.guide=malloc(sizeof(Guide)*n);
-    if (need_denoise) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
-  }
-  if (need_media) e.media=malloc(sizeof(PtMedia)*n);
-  if (need_matte) e.matte=malloc(sizeof(V)*n);
-  if (need_groups) e.groups=malloc(sizeof(PtLightGroups)*n);
-  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_groups && !e.groups) || (need_denoise && (!e.glossy || !tmp))) {
-    error="Scene3D plate allocation failed"; goto done;
-  }
-  for (unsigned j=0;j<world.count+world.sphere_clouds;j++) {
-    const Material *m=&world.objects[j].m;
-    const BsMatExt *me=world.objects[j].ext;
-    if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z!=0 ||
-                         (me && me->present_bits))) { pt_init_ggx(); break; }
-  }
-  pt_init_samples();
-  s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
-  e.lens=pt_lens(c,0);
-  plate_resolve_roi(&e,&world,c);
-  error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
-  if (error) goto done;
-  uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
-  if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
-  if (filter_here) pt_filter(&e,tmp);
-  if ((error=pt_photons(&e))) goto done;
-  if ((error=pt_shafts(&e))) goto done;
-  if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;
-  if (s->reveal.mode) pt_reveal_apply(&e,&s->reveal);
-  for (size_t j=0;j<n;j++) {
-    V4 v=e.output[j];
-    if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
-    for (int k=0;k<4;k++)
-      out[4*j+k]=bound(v[k],0,65000);
-  }
-done:
-  free(e.media);
-  free(e.matte);
-  free(e.groups);
-  if (ps) ps->busy=false;
-  else if (owned) {
-    free(e.output);
-    free(e.glossy);
-    free(e.guide);
-    free(tmp);
-  }
-  pt_release(&world);
-  return error;
-}
+#include "integrate_render.h"
