@@ -299,3 +299,93 @@ test "bloodshot.capture: clipped render verifies only [start_frame, end_frame)" 
         assert !clipped_render_verify_ok(0u64, 12u64, false, "$root/full.mp4")?
     }
 }
+
+@derive(Copy)
+priv struct MultiTapCollapseWitness {
+    use_ink: bool
+}
+
+impl Painter for MultiTapCollapseWitness {
+    fn draw(r: MultiTapCollapseWitness, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x141820u32, 1.0)) })
+        let root = v.open_stack("mt-root", ui.Box { style: bg, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let x: f32 = if s.frame < 3u64 {
+            8.0
+        } else if s.frame == 3u64 {
+            let t3 = frame_to_ns(3u64, Fps(10u32))
+            let dt = if s.t_ns >= t3 { secs(s.t_ns - t3) } else { -secs(t3 - s.t_ns) }
+            20.0 + dt * 240.0
+        } else {
+            32.0
+        }
+        let _ = draw_panel(mut v, "box", ui.Rect.new(x, 16.0, 20.0, 20.0), PanelSpec { fill: ui.Color.from_rgb(0xe89030u32, 1.0) })
+        if r.use_ink {
+            st.shader(ui.Rect.new(0.0, 0.0, 64.0, 64.0), bloodshot.gpu.ShaderKind.InkWater { water: bloodshot.gpu.InkWater.new() }, 0.0, 1.0)
+        }
+        v.end(move root)
+    }
+}
+
+test "bloodshot.capture: multi-tap shutter collapses static frames bit-exact and skips InkWater dither" {
+    if std.os.target_os() != 1u8 { return }
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("mt-collapse")
+        let root = "target/mt-collapse-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let frames = 6u64
+        let spec = CanvasSpec {
+            width_px: EvenPx(64u32), height_px: EvenPx(64u32), fps: Fps(10u32),
+            scale: .OneX, shutter_samples: SubSamples(8u8), shutter_deg: ShutterDeg(180u16),
+            ..CanvasSpec.hd1080p60()
+        }
+        let dur = frame_to_ns(frames, spec.fps)
+        let sc = Scene<MultiTapCollapseWitness> {
+            title: "MultiTapCollapse", spec, duration_ns: dur,
+            rig: MultiTapCollapseWitness { use_ink: false },
+            tl: CompiledTimeline.empty(dur), audio: [],
+        }
+        let opts = RenderOptions {
+            format: Format.Mp4H264, backend: Backend.Ffmpeg,
+            verify_before_render: false, check_lufs: false, frame_hashes: true, log_progress: false,
+        }
+        let blur8 = BlurConfig { mode: .Fixed { samples: SubSamples(8u8) }, kernel: .Hann, dither: true }
+        std.sys.Stdio.Capture.clear_stderr()
+        let st8 = render_video_with(sc, spec, "$root/mt8.mp4", VideoRenderOptions {
+            start_frame: 0, end_frame: frames, render: opts, blur: blur8, include_audio: false,
+        })?
+        let exp8 = expand_hash_lines(extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "").view_of())
+        // Frames 1, 2, and 5 are static repeats of frames 0, 1, and 4; frame 3 moves across taps.
+        assert st8.frames == frames && st8.dedup_frames == 3u64
+        assert exp8.len() == frames
+
+        let spec1 = CanvasSpec { shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(0u16), ..spec }
+        let blur1 = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Hann, dither: false }
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = render_video_with(sc, spec1, "$root/mt1.mp4", VideoRenderOptions {
+            start_frame: 0, end_frame: frames, render: opts, blur: blur1, include_audio: false,
+        })?
+        let exp1 = expand_hash_lines(extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "").view_of())
+        // Static frames match 1-tap bit-for-bit; moving frame 3 stays blurred and distinct from 1-tap.
+        for f in [0u64, 1, 2, 4, 5] {
+            assert exp8[f] == exp1[f]
+        }
+        assert exp8[3] != exp1[3]
+
+        // InkWater with dither enabled relies on bs_blur_dither_phase() and must not collapse/dedup.
+        let sc_ink = Scene<MultiTapCollapseWitness> {
+            title: "MultiTapInk", spec, duration_ns: dur,
+            rig: MultiTapCollapseWitness { use_ink: true },
+            tl: CompiledTimeline.empty(dur), audio: [],
+        }
+        let blur4 = BlurConfig { mode: .Fixed { samples: SubSamples(4u8) }, kernel: .Hann, dither: true }
+        let st_ink = render_video_with(sc_ink, spec, "$root/ink.mp4", VideoRenderOptions {
+            start_frame: 0, end_frame: 3, render: RenderOptions { frame_hashes: false, ..opts }, blur: blur4, include_audio: false,
+        })?
+        assert st_ink.frames == 3u64 && st_ink.dedup_frames == 0u64
+    }
+}
