@@ -31,7 +31,7 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   into a new file in the same folder. Films are exempt.
 - **Native C/Obj-C, shader, and shell files stay small.** Each `.c`, `.m`, and `.h` file in `src/mac/`,
   `src/linux/`, `src/win/`, `src/gpu/`, top-level `src/*.h`, and non-vendor `tools/` is at most 750 lines, and each non-vendor `src/**/*.inc` and `tools/**/*.inc`
-  shader include and `scripts/**/*.sh` shell script is at most 750 lines. Every `src/mac/*.m` and non-vendor `src/{linux,win,gpu}/**/*.c` is listed in `c_sources`
+  shader include and `scripts/**/*.sh` shell script is at most 750 lines. Every `src/mac/*.m` is listed in `src/mac/sources.list` (built incrementally into `src/.maclib/libbsmac.a` by `scripts/lib/mac_archive.sh`) and every non-vendor `src/{linux,win,gpu}/**/*.c` is listed in `c_sources`
   in `src/package.blood`; macOS Obj-C compiles under `-std=c23 -fobjc-arc -Wall -Wextra -Werror`
   and exports only `bloodshot_*` symbols.
 - **Lint is clean.** `blood-lint.json` is `{"lexicon": true, "allow": [], "affine": ["bloodshot.Coupled", "bloodshot.Hooked"]}` — 0 warnings and 0
@@ -118,7 +118,33 @@ Summary of the core rules (full guides live in `skills/bloodshot/references/`).
   `BLOOD_STD_STORE=<main>/.toolchain/blood-0.0.23-$(cut -c1-9 scripts/BLOOD_SHA)/bin/std-store` (or
   `<main>/.blood/std-store` for `sync`-populated checkouts). Blood 0.0.23 stores workspace
   caches under `<cache>/v1/ws/<key>/f36/` (override with a `0700` `BLOOD_CACHE_DIR` outside the checkout).
-- **Builds & remote renders.** `verify`, `strip`, `beats`, and `render` rebuild incrementally and
+- **Builds & remote renders.** `build`, `verify`, `strip`, `beats`, and `render` rebuild incrementally (`build --force` forces a rebuild) and
   notice timestamp-preserving edits. `target/<film>` is a standalone macOS executable; copy it
   with its referenced assets (preserving repo-relative paths) to run on another compatible Mac.
   Nothing rendered is committed.
+
+## Local macOS Optimization Discipline & Agent Harness
+
+This checkout carries verified local Apple Silicon optimizations. Preserve every invariant below before keeping any change:
+
+### Zero-regression optimization contract
+- **No trade-off regressions.** Never ship an optimization that regresses runtime frame time, visual/pixel parity, build latency, memory/resource cleanup, concurrency safety, or any repo gate.
+- **Measure before and after.** Establish a warm baseline first (`BLOODSHOT_GPU_INFO=1`, `blood build --self-profile-json`, `--session` NDJSON, or `perf/`), test under identical conditions, and keep a change only when it delivers a repeatable win above measurement noise.
+- **Verify parity and gates.** Confirm exact byte/pixel parity against the unmodified baseline (or inspect visual diffs intentionally), add a focused regression test when testable offline, run targeted tests (`./scripts/bloodshot test --only <path>`), and pass `./scripts/bloodshot static`, `./scripts/bloodshot dag`, and `./scripts/bloodshot lint --check`. Never weaken tests, silence errors, or violate zero-Python / file-size / `-Wall -Wextra -Werror` rules.
+- **Revert neutral or regressive ideas and remember why:**
+  - `flat_loop` vs `spatial_quartet` priority: rejected (`flat_loop` was ~25% slower on `celadon` and serves deep-bounce scenes covered by explicit parity tests).
+  - `--dev` builds or `BLOOD_DIRECT_LD=1`: rejected (minimal warm gain; `--dev` triggered ~55 s cold rebuilds).
+  - Dynamic `.dylib` for `src/mac`: rejected (Apple `ld` links static `libbsmac.a` in ~167 ms, so a `.dylib` adds `@rpath`/relocation fragility for negligible gain).
+- **Upstream policy.** `CONTRIBUTING.md` rejects external PRs and code patches in issues; keep local optimizations cleanly maintained in this checkout only.
+
+### Local macOS build & runtime architecture
+- **Incremental macOS static archive (`src/.maclib/libbsmac.a`).** `src/mac/sources.list` lists all `src/mac/*.m` translation units (checked 1:1 by `./scripts/bloodshot static`). `scripts/lib/mac_archive.sh` compiles them in parallel with Blood's exact flags (`--target=arm64-apple-macosx15.0 -O3 -std=c23 -fobjc-arc -Wall -Wextra -Werror -mcpu=apple-m1`) and `-MMD` depfiles + single-pass nanosecond `stat` invalidation, and `src/package.blood` links `lib_dirs: [".maclib"]`, `libs: ["z", "bsmac"]`.
+  - Result: warm film-only 1-line edit `stage=link` dropped from ~3.3–3.7 s to ~0.59 s (total rebuild ~4.6 s to ~1.74 s), no-op `./scripts/bloodshot build` dropped from ~4.9 s to ~40 ms, single-`.m`/`.inc`/`#embed .blood` edits recompile only the affected `.o` (~0.7–0.9 s), and Metal PNG output stays bit-for-bit identical to `HEAD`.
+  - When adding or removing a `src/mac/*.m` file, update `src/mac/sources.list` (do not put `mac/*.m` back into `c_sources` in `src/package.blood`). Keep `-Wall -Wextra -Werror` in both `src/package.blood` and `scripts/lib/mac_archive.sh`.
+- **OIDN 4-slot LRU filter cache (`src/mac/pathtrace_oidn_mac.m`).** Keeps up to 4 `(w, h, guided, auxMode, quality)` filters resident across full-frame and cropped `object`/`rect` renders inside `--session` (~6–8× faster OIDN return passes, exact byte parity). Always verify changes with `./scripts/bloodshot test --only src/host/tests/session_tests.blood` and `./scripts/bloodshot test --only src/host/tests/pathtrace_oidn_tests.blood`.
+
+### Fast agent harness (macOS arm64)
+- **Standalone CLI (~25 ms startup):** prefer `bloodshot` (`~/.local/bin/bloodshot`) for `probe`, `project`, `sheet`, `image`, `qa`, `measure`, `track`, and `daylight`; use `./scripts/bloodshot` from repo root for `catalog`, `build`, `verify`, `test`, `static`, `dag`, `lint`, and `render`.
+- **Zero-relink lookdev loop:** author new films in `src/examples/studies/<slug>.blood` (unique `namespace bloodshot.<slug>;`, starting with `a`–`z`), expose tunable controls via `FilmParams` + `run_parametric_cli`, build once with `./scripts/bloodshot build <slug>`, then drive `./target/<slug>` directly (`--lint --json`, `--stills`, `--crop`, `--pick`, or persistent `--session --size 640x360 --scale 1` NDJSON).
+- **Preview vs delivery budgets:** 2D stills at `--size 960x540 --scale 1` and motion checks with `--draft` (540p30); 3D lookdev at `640x360` with `BLOODSHOT_SPP=16 BLOODSHOT_DENOISE=oidn`; 1080p 3D stills with `BLOODSHOT_ADAPTIVE_ERROR=0.03`; 1080p60 3D video with `BLOODSHOT_SPP=16 BLOODSHOT_DENOISE=oidn --temporal-merge 1`.
+- **Headless visual QA:** inspect rendered PNG stills/contact sheets directly before full 60 fps renders; never launch `bloodshot view` or GUI windows without explicit user permission.
