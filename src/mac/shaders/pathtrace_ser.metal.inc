@@ -99,6 +99,7 @@ bool covered(Coverage c,device const Object &o,uint primitive,float2 bc) {
 // bounce budget and cannot hide another layer immediately behind it.
 template <typename T, typename Q>
 auto visible_hit(Q q,ray r,RayScene<T> s,uint mask,float time) {
+    q.force_opacity(forced_opacity::opaque);
     auto hit=intersect_ray(q,r,s.tree,mask,time);
     if (has_alpha) {
         while (hit.type==intersection_type::triangle &&

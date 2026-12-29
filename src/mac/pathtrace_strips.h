@@ -251,8 +251,12 @@ static BsStripGrid trace_strip_dims(id<MTLDevice> dev, const BsTrace *frame, boo
                   c[BS_CAM_ADAPTIVE_ERROR] > 0 && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
     // Keep 128M for volume (no MaxHwStripPixels cap) and multi-wave adaptive (3x3
     // window clamps to strip tiles); restore 512M on fixed/scalar paths for high-spp occupancy.
+    // On software RT (Apple7/8), non-deforming fixed/scalar paths amortize strip receipt
+    // and command-buffer overhead at 16M rays while keeping adaptive/deforming/volume caps intact.
     const uint64_t hwBudget = (!volume && !g.adaptWave) ? (512u << 20) : (128u << 20);
-    g.budget = g.hardwareRT ? hwBudget : (frame->deforming ? 256u << 10 : 2u << 20);
+    const uint64_t swBudget = (!volume && !g.adaptWave && !frame->deforming) ? (16u << 20)
+                            : (frame->deforming ? (256u << 10) : (2u << 20));
+    g.budget = g.hardwareRT ? hwBudget : swBudget;
     if (!g.hardwareRT && (c[BS_CAM_AIR_BOX_ENABLED]>0 || frame->plume)) g.budget=MIN(g.budget,512u<<10);
     if (frame->groomIndices) g.budget=g.hardwareRT ? 4u<<20 : 64u<<10;
     if (g.adaptWave)
@@ -590,7 +594,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
             }
         } else {
             MTLSize group=lanes==1 ? ((!volume && program.flatLoop) ? MTLSizeMake(8,4,1) : MTLSizeMake(16,8,1))
-                                   : MTLSizeMake(32,2,1);
+                                   : (lanes==4 && tile.size.height>=8u ? MTLSizeMake(8,8,1) : MTLSizeMake(32,2,1));
             NSUInteger span=tile.size.width;
             NSUInteger width=lanes==1 ? span : (span*lanes+31)&~(NSUInteger)31;
             [ce dispatchThreads:MTLSizeMake(width,tile.size.height,1) threadsPerThreadgroup:group];

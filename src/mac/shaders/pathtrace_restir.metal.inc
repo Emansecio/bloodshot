@@ -27,16 +27,24 @@ Response evaluate(PhaseLobe m,float3,float3 l) {
     float f=phase_value(m,l);
     return Response{float3(f),float3(0),f};
 }
+struct DirectSample {
+    float3 dir, flux;
+    float pl, distance, specularScale;
+    int star;
+    uint ignore, group;
+    bool alone, fromDome;
+};
 template <typename Receiver>
-Direct proposal(device const Object *objects,device const MapBank &bank,constant Camera &cam,
-                Dome env,device const float *cdf,float3 pos,float3 v,Receiver m,float3 u,bool last) {
-    Direct dark={Response{float3(0),float3(0),0},float3(0),0,-1,0};
+DirectSample sample_direct(device const Object *objects,device const MapBank &bank,constant Camera &cam,
+                           Dome env,device const float *cdf,float3 pos,Receiver m,float3 u,bool last) {
+    DirectSample dark={float3(0),float3(0),0,0,1,-1,0,0,false,false};
     float3 l,flux;
     float pl,dist;
     float specularScale=1;
     int star=-1;
     uint ignore=0, group=0;
-    if (has_dome && u.z<cam.env.w) {
+    bool fromDome=has_dome && u.z<cam.env.w;
+    if (fromDome) {
         flux=env_sample(env,cdf,cam,u.xy,l,pl);
         dist=1e5f;
     } else {
@@ -122,22 +130,33 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         }
     }
     if (pl<=0 || !receives(m,l) || peak(flux)<=0) return dark;
-    Response f=evaluate(m,v,l);
-    f.gloss*=specularScale;
-    float w=last ? 1.f : mis(pl,f.pdf);
+    return DirectSample{l,flux,pl,dist,specularScale,star,ignore,group,last,fromDome};
+}
+template <typename Receiver>
+Direct eval_direct(constant Camera &cam,float3 pos,float3 v,Receiver m,DirectSample ds) {
+    Response f=evaluate(m,v,ds.dir);
+    f.gloss*=ds.specularScale;
+    float w=ds.alone ? 1.f : mis(ds.pl,f.pdf);
     float dw=w;
-    float3 scale=flux*(w/pl);
+    float3 scale=ds.flux*(w/ds.pl);
     // The volume includes visible sky and indirect diffuse, but explicit
     // finite emitters still need a local shadow. Only GGX continues here.
     float3 diffuse=f.diffuse*scale;
     if (probe_grid(cam)) {
         float pw=probe_weight(cam,pos,probe_normal(m));
         if (pw>0.f) {
-            diffuse=u.z<cam.env.w ? diffuse*(1.f-pw) : mix(diffuse,f.diffuse*flux/pl,pw);
-            if (u.z>=cam.env.w) dw=mix(w,1.f,pw);
+            diffuse=ds.fromDome ? diffuse*(1.f-pw) : mix(diffuse,f.diffuse*ds.flux/ds.pl,pw);
+            if (!ds.fromDome) dw=mix(w,1.f,pw);
         }
     }
-    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore,last,w,dw,group};
+    return Direct{Response{diffuse,f.gloss*scale,ds.pl},ds.dir,ds.distance,ds.star,ds.ignore,ds.alone,w,dw,ds.group};
+}
+template <typename Receiver>
+Direct proposal(device const Object *objects,device const MapBank &bank,constant Camera &cam,
+                Dome env,device const float *cdf,float3 pos,float3 v,Receiver m,float3 u,bool last) {
+    DirectSample ds=sample_direct(objects,bank,cam,env,cdf,pos,m,u,last);
+    if (ds.pl<=0) return Direct{Response{float3(0),float3(0),0},float3(0),0,-1,0};
+    return eval_direct(cam,pos,v,m,ds);
 }
 
 float target(Direct d) {
@@ -571,8 +590,11 @@ Response direct_light(World scene,device const Object *objects,device const MapB
 #endif
                       ) {
     Direct pick;
+    DirectSample ds={};
     float W=1;
-    if (depth>0 && (runtime_features ? cam.reuse.x>0 : has_di)) {
+    bool useDi=depth>0 && (runtime_features ? cam.reuse.x>0 : has_di);
+    Response none={float3(0),float3(0),0};
+    if (useDi) {
         int2 extent=int2(samples.get_width(),samples.get_height());
         float sum=0,selected=1,count=0;
         float selfWeight=cam.reuse.x/max(1.f,cam.quality.x);
@@ -604,17 +626,25 @@ Response direct_light(World scene,device const Object *objects,device const MapB
         }
         float denom=count*selected;
         W=(trace_finite(sum) && trace_finite(denom) && denom>0) ? sum/denom : 0.f;
-    } else pick=proposal(objects,bank,cam,env,cdf,pos,v,m,random,last);
-    Response none={float3(0),float3(0),0};
-    if (pick.f.pdf<=0) return none;
-    pos=light_origin(m,pos,pick.dir);
+        if (pick.f.pdf<=0) return none;
+    } else {
+        ds=sample_direct(objects,bank,cam,env,cdf,pos,m,random,last);
+        if (ds.pl<=0) return none;
+    }
+    float3 dir=useDi ? pick.dir : ds.dir;
+    float dist=useDi ? pick.distance : ds.distance;
+    uint ign=useDi ? pick.ignore : ds.ignore;
+    int star=useDi ? pick.star : ds.star;
+    float3 origPos=pos;
+    pos=light_origin(m,pos,dir);
     float3 bundle=1;
-    float first=fiber_bundle_exit(scene,objects,m,pos,pick.dir,pick.distance,time,2u,bundle);
+    float first=fiber_bundle_exit(scene,objects,m,pos,dir,dist,time,2u,bundle);
     bool skipped=false;
-    float starDist=pick.distance;
-    float3 filter=visibility_skipped(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,
-                                     clear_shadows(cam),has_stars ? pick.star : -1,skipped,starDist);
+    float starDist=dist;
+    float3 filter=visibility_skipped(scene,objects,bank,pos,dir,dist,time,first,ign,
+                                     clear_shadows(cam),has_stars ? star : -1,skipped,starDist);
     if (peak(filter)==0) return none;
+    if (!useDi) pick=eval_direct(cam,origPos,v,m,ds);
     float corona=(has_stars && pick.star>=0) ? photosphere_T(objects[pick.star],cam,pos,pick.dir,starDist,airKey+4) : 1.f;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
     if (skipped && !pick.alone) {
